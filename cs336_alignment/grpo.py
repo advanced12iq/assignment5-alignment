@@ -58,3 +58,59 @@ def get_response_log_probs(
         out["token_entropy"] = entropy
 
     return out
+
+
+def compute_rollout_rewards(
+    reward_fn: Callable[[str, str], dict[str, float]],
+    rollout_responses: list[str],
+    repeated_ground_truths: list[str],
+) -> tuple[torch.Tensor, dict[str, float]]:
+    scored = [reward_fn(resp, gt) for resp, gt in zip(rollout_responses, repeated_ground_truths)]
+
+    raw_rewards = torch.tensor([s["reward"] for s in scored], dtype=torch.float32)
+
+    metadata = {
+        "mean_reward": float(raw_rewards.mean()),
+        "mean_format_reward": float(sum(s["format_reward"] for s in scored) / len(scored)),
+        "mean_answer_reward": float(sum(s["answer_reward"] for s in scored) / len(scored)),
+    }
+    # print(metadata)
+    return raw_rewards, metadata
+
+
+def compute_group_normalized_rewards(
+    raw_rewards: torch.Tensor,
+    group_size: int,
+    baseline: Literal["mean", "none"] = "mean",
+    advantage_eps: float = 1e-6,
+    advantage_normalizer: Literal["std", "none", "mean"] = "std",
+) -> tuple[torch.Tensor, dict[str, float]]:
+    grouped = raw_rewards.view(-1, group_size)
+    group_mean = grouped.mean(dim=1, keepdim=True)
+
+    if baseline == "mean":
+        centered = grouped - group_mean
+    elif baseline == "none":
+        centered = grouped
+    else:
+        raise ValueError(f"unknown baseline {baseline}")
+
+    if advantage_normalizer == "std":
+        group_std = grouped.std(dim=1, keepdim=True)
+        advanteges = centered / (group_std + advantage_eps)
+    elif advantage_normalizer == "mean":
+        advanteges = centered / (group_mean + advantage_eps)
+    elif advantage_normalizer == "none":
+        advanteges = centered
+    else:
+        raise ValueError(f"unknown advantage_normalizer {advantage_normalizer}")
+
+    advantages = advanteges.reshape(-1)
+
+    metadata = {
+        "mean_advantage": float(advantages.mean()),
+        "std_advantage": float(advantages.std()),
+        "max_advantage": float(advantages.max()),
+        "min_advantage": float(advantages.min()),
+    }
+    return advantages, metadata
