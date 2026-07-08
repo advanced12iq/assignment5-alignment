@@ -340,7 +340,28 @@ def run_grpo_train_step(
                 Dict with metadata from the underlying loss call, gradient norm
                 before clipping, and any other statistics you might want to log.
     """
-    raise NotImplementedError
+    from cs336_alignment.grpo import grpo_train_step as _impl
+
+    return _impl(
+        model,
+        tokenizer,
+        optimizer,
+        gradient_accumulation_steps,
+        max_grad_norm,
+        reward_fn,
+        repeated_prompts,
+        rollout_responses,
+        repeated_ground_truths,
+        group_size,
+        baseline,
+        advantage_eps,
+        advantage_normalizer,
+        importance_reweighting_method,
+        old_log_probs,
+        cliprange,
+        loss_normalization,
+        normalization_constant,
+    )
 
 
 """

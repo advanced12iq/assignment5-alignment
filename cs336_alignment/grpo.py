@@ -190,3 +190,89 @@ def aggregate_loss_across_microbatch(
 
     # loss.backward()
     return loss
+
+
+def grpo_train_step(
+    model: torch.nn.Module,
+    tokenizer: PreTrainedTokenizerBase,
+    optimizer: torch.optim.Optimizer,
+    gradient_accumulation_steps: int,
+    max_grad_norm: float | None,
+    reward_fn: Callable[[str, str], dict[str, float]],
+    repeated_prompts: list[str],
+    rollout_responses: list[str],
+    repeated_ground_truths: list[str],
+    group_size: int,
+    baseline: Literal["mean", "none"] = "mean",
+    advantage_eps: float = 1e-6,
+    advantage_normalizer: Literal["std", "none", "mean"] = "std",
+    importance_reweighting_method: Literal["none", "noclip", "grpo", "gspo"] = "none",
+    old_log_probs: torch.Tensor | None = None,
+    cliprange: float | None = None,
+    loss_normalization: Literal["sequence", "constant"] = "sequence",
+    normalization_constant: int | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
+    tokenized = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
+    input_ids_full = tokenized["input_ids"]
+    labels_full = tokenized["labels"]
+    response_mask_full = tokenized["response_mask"]
+
+    raw_rewards, reward_metadata = compute_rollout_rewards(
+        reward_fn, rollout_responses, repeated_ground_truths
+    )
+    advantages, adv_metadata = compute_group_normalized_rewards(
+        raw_rewards, group_size, baseline, advantage_eps, advantage_normalizer
+    )
+    advantages = advantages.unsqueeze(-1)
+
+    n = input_ids_full.shape[0]
+    microbatch_size = n // gradient_accumulation_steps
+
+    total_loss = torch.zeros(())
+    for step in range(gradient_accumulation_steps):
+        lo = step * microbatch_size
+        hi = lo + microbatch_size
+
+        mb_input_ids = input_ids_full[lo:hi]
+        mb_labels = labels_full[lo:hi]
+        mb_response_mask = response_mask_full[lo:hi]
+        mb_advantages = advantages[lo:hi]
+        mb_old_log_probs = old_log_probs[lo:hi] if old_log_probs is not None else None
+
+        log_probs_out = get_response_log_probs(model, mb_input_ids, mb_labels, return_token_entropy=False)
+        policy_log_probs = log_probs_out["log_probs"]
+
+        per_token_loss, _loss_metadata = compute_policy_gradient_loss(
+            raw_rewards_or_advantages=mb_advantages,
+            policy_log_probs=policy_log_probs,
+            importance_reweighting_method=importance_reweighting_method,
+            old_log_probs=mb_old_log_probs,
+            cliprange=cliprange,
+            response_mask=mb_response_mask,
+        )
+
+        mb_loss = aggregate_loss_across_microbatch(
+            per_token_loss, mb_response_mask, loss_normalization, normalization_constant
+        )
+        scaled_loss = mb_loss / gradient_accumulation_steps
+        scaled_loss.backward()
+        total_loss = total_loss + scaled_loss.detach()
+
+    metadata: dict[str, torch.Tensor | float] = {**reward_metadata, **adv_metadata}
+
+    if max_grad_norm is not None:
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        metadata["grad_norm"] = grad_norm.detach()
+
+    optimizer.step()
+    optimizer.zero_grad()
+
+    return total_loss, metadata
+
+
+if __name__ == "__main__":
+    r = torch.tensor([1.0, 0.0, 0.0, 1.0])
+    adv, meta = compute_group_normalized_rewards(r, group_size=2)
+    print(adv)
+    # print(meta)
+    print("end")
